@@ -186,13 +186,18 @@ int main(void)
 {
     XVideoSetMode(640, 480, 32, REFRESH_DEFAULT);
     debugPrint("================================================\n");
-    debugPrint(" Symphony Xbox Probe v0.1.0 (GP DMA Recorder)\n");
+    debugPrint(" Symphony Xbox Probe v" PROBE_VERSION " (GP DMA Recorder)\n");
     debugPrint("================================================\n");
 
     debugPrint("[0/7] Mounting E:...\n");
     if (!nxIsDriveMounted('E')) {
         int mounted = nxMountDrive('E', "\\Device\\Harddisk0\\Partition1\\");
 		debugPrint("[0/7] nxMountDrive('E') -> %d\n", mounted);
+    }
+	
+	if (!ensure_dir(PROBE_ROOT)) {
+    debugPrint("ERR: Could not create %s. Halting.\n", PROBE_ROOT);
+    while (1) Sleep(1000);
     }
 
     if (!apu_dma_init()) {
