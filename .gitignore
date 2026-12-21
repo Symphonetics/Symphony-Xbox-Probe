@@ -4,3 +4,7 @@ bin/
 *.iso
 *.wav
 *.json
+*.save
+*.xbe
+*.o
+*.d

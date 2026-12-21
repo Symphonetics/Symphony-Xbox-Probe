@@ -52,14 +52,19 @@ static void *alloc_phys(uint32_t size, uint32_t *phys) { return alloc_aligned(si
 static int fe_timeouts = 0;
 static void fe_write(uint32_t method, uint32_t value)
 {
-    for (int i = 0; i < 2000000; i++) {
+    if (fe_timeouts >= 3) return;
+    for (int i = 0; i < 50000; i++) {
         if ((apu_rd(0x20010) & ~3u) >= 0x10) {
             apu_wr(0x20000 + method, value);
             return;
         }
     }
     fe_timeouts++;
+    debugPrint("FE TIMEOUT #%d m=0x%X fectl=0x%08X fefse=0x%08X\n",
+               fe_timeouts, (unsigned)method,
+               (unsigned)apu_rd(0x1100), (unsigned)apu_rd(0x20010));
 }
+
 
 static void fe_settle(void)
 {
@@ -102,6 +107,8 @@ static uint8_t *g_voices, *g_sge, *g_ssl, *g_hrtf_t, *g_hrtf_c, *g_notify, *g_sa
 static uint32_t g_voices_p, g_sge_p, g_ssl_p, g_hrtf_t_p, g_hrtf_c_p, g_notify_p, g_samples_p, g_silence_p;
 static volatile uint32_t *g_gp_scratch = NULL;
 static int g_fmt2_msb_aligned = 1; // auto-detected via 1-frame canary
+static uint32_t g_dma_ctrl = 0x004be2u;
+static uint32_t g_dma_wrap = 0x3fffffu;
 
 // ---------------------------------------------------------------- Voice helpers
 typedef struct {
@@ -206,12 +213,13 @@ static int ac97_rings_contiguous(void)
 
 static void ac97_own_rings(void)
 {
+    debugPrint("[init] ac97_own_rings() fallback active\n");
     uint32_t ring_p = 0;
     uint32_t *ring = (uint32_t *)alloc_aligned(0x1000, 0x1000, &ring_p);
     if (!ring) return;
     for (int k = 0; k < 64; k++) {
         ring[k * 2] = g_silence_p;
-        ring[k * 2 + 1] = 0x80000000u | 2048u;
+        ring[k * 2 + 1] = 2048u; // no IOC bit
     }
     volatile uint32_t *mmio = (volatile uint32_t *)0xfec00000u;
     volatile uint8_t *pb = (volatile uint8_t *)0xfec00000u;
@@ -220,6 +228,7 @@ static void ac97_own_rings(void)
     pb[0x115] = 31;
     pb[0x175] = 31;
 }
+
 
 static void silence_callback(void *device, void *data)
 {
@@ -308,10 +317,38 @@ static unsigned assemble_gp_dma_recorder(volatile uint32_t *to)
     return a.n;
 }
 
+static int canary_match(uint32_t raw, int *msb_out)
+{
+    if ((raw & 0xffffff00u) == (GP_MARK_SYMPHONY << 8)) { *msb_out = 1; return 1; }
+    if ((raw & 0x00ffffffu) == GP_MARK_SYMPHONY)        { *msb_out = 0; return 1; }
+    return 0;
+}
+
+static uint32_t gp_run_canary(uint32_t ctrl, uint32_t count,
+                              uint32_t w4, uint32_t w5, uint32_t w6,
+                              uint32_t check_off)
+{
+    volatile uint32_t *dst = g_gp_scratch + (check_off / 4u);
+    dst[0] = 0xDEADBEEFu;
+    gp_x_wr(GP_DMA_NODE + 0u, 0x004000u);
+    gp_x_wr(GP_DMA_NODE + 1u, ctrl);
+    gp_x_wr(GP_DMA_NODE + 2u, count);
+    gp_x_wr(GP_DMA_NODE + 3u, GP_MB_MARK);
+    gp_x_wr(GP_DMA_NODE + 4u, w4);
+    gp_x_wr(GP_DMA_NODE + 5u, w5);
+    gp_x_wr(GP_DMA_NODE + 6u, w6);
+    gp_x_wr(GP_MB_TARGET, 1u);
+    gp_x_wr(GP_MB_RECORDED, 0u);
+    gp_x_wr(GP_MB_ACTIVE, 1u);
+    for (int t = 0; t < 200 && gp_x_rd(GP_MB_ACTIVE) != 0; t++) Sleep(1);
+    return dst[0];
+}
+
 static int apu_dma_init(void)
 {
     apu_pci_enable();
-
+	debugPrint("[1/7] PCI enabled\n");
+	
     g_voices  = (uint8_t *)alloc_phys(256 * 128, &g_voices_p);
     g_sge     = (uint8_t *)alloc_phys(0x4000, &g_sge_p);
     g_ssl     = (uint8_t *)alloc_phys(0x4000, &g_ssl_p);
@@ -325,6 +362,8 @@ static int apu_dma_init(void)
         debugPrint("ERR: APU table allocation failed\n");
         return 0;
     }
+	debugPrint("[2/7] Buffers allocated\n");
+
 
     // Halt & reset APU in DirectSound bring-up order
     apu_wr(0x1004, 0);
@@ -378,7 +417,9 @@ static int apu_dma_init(void)
     apu_wr(0x2030, g_sge_p);
     apu_wr(0x2034, g_ssl_p);
     apu_wr(0x115c, g_notify_p);
-
+    
+	debugPrint("[3/7] APU reset OK (fectl=0x%08X fefse=0x%08X)\n",
+           (unsigned)apu_rd(0x1100), (unsigned)apu_rd(0x20010));
     fe_write(0x2a4, 0xfffu);
     fe_write(0x2b0, 0xfffu);
     fe_write(0x2a0, 0xfffu);
@@ -395,10 +436,25 @@ static int apu_dma_init(void)
     for (int bin = 0; bin < 32; bin++) fe_write(0x200u + 4u * (uint32_t)bin, 0);
     fe_settle();
 
+    debugPrint("[4/7] FE setup done (timeouts=%d)\n", fe_timeouts);
+    if (fe_timeouts > 0) return 0;
+
     // Start AC'97 silent stream so 48 kHz APU clock ticks on real hardware
+	debugPrint("[4a/7] Calling XAudioInit...\n");
     XAudioInit(16, 2, silence_callback, NULL);
-    if (!ac97_rings_contiguous()) ac97_own_rings();
+	int contig = ac97_rings_contiguous();
+	debugPrint("[4b/7] XAudioInit OK (contig=%d)\n", contig);
+    if (!contig) {
+		ac97_own_rings();
+	} else {
+		// Prime 4 silence buffers before starting DMA so LVI != CIV
+		for (int k = 0; k < 4; k++) {
+			XAudioProvideSamples(g_silence, 4096, 0);
+		}
+	}
+	debugPrint("[4c/7] Calling XAudioPlay...\n");
     XAudioPlay();
+    debugPrint("[5/7] XAudioPlay OK\n");
 
     // Enable XGSCNT sample clock (auto-probe SECTL bits 3..4: 0x08 vs 0x18)
     uint32_t sectl_modes[2] = {0x08u, 0x18u};
@@ -456,7 +512,8 @@ static int apu_dma_init(void)
     apu_wr(0x3ff10, 1);
     apu_wr(0x3ff14, 0xffu);
     for (uint32_t f = 0; f < 4; f++) apu_wr(0x302c + f * 0x10u, apu_rd(0x3024 + f * 0x10u));
-    gp_reset(3);
+    debugPrint("[6/7] Releasing GP...\n");
+	gp_reset(3);
 
     Sleep(30);
     uint32_t mark = gp_x_rd(GP_MB_MARK);
@@ -470,31 +527,39 @@ static int apu_dma_init(void)
         return 0;
     }
 
-    // 1-frame fmt2 alignment canary using X:0x0010 (GP_MB_MARK = 0x594D50, untouched by VP)
-    volatile uint32_t *cap_dst = g_gp_scratch + (GP_CAPTURE_BASE / 4u);
-    cap_dst[0] = 0xDEADBEEFu;
-    gp_x_wr(GP_DMA_NODE + 0u, 0x004000u);
-    gp_x_wr(GP_DMA_NODE + 1u, 0x004be2u);
-    gp_x_wr(GP_DMA_NODE + 2u, 1u);
-    gp_x_wr(GP_DMA_NODE + 3u, GP_MB_MARK);
-    gp_x_wr(GP_DMA_NODE + 4u, 0x000000u);
-    gp_x_wr(GP_DMA_NODE + 5u, GP_CAPTURE_BASE);
-    gp_x_wr(GP_DMA_NODE + 6u, 0x3fffffu);
-    gp_x_wr(GP_MB_TARGET, 1u);
-    gp_x_wr(GP_MB_RECORDED, 0u);
-    gp_x_wr(GP_MB_ACTIVE, 1u);
-
-    for (int t = 0; t < 200 && gp_x_rd(GP_MB_ACTIVE) != 0; t++) Sleep(1);
-    uint32_t canary = cap_dst[0];
-    if ((canary & 0xffffff00u) == (GP_MARK_SYMPHONY << 8)) {
-        g_fmt2_msb_aligned = 1;
-    } else if ((canary & 0x00ffffffu) == GP_MARK_SYMPHONY) {
-        g_fmt2_msb_aligned = 0;
+    // 1-frame canary + 2x2 bisection (word4 vs word5, Page 0 vs Page 2, 0x4BE2 vs retail 0x59C2/0x59D2)
+    uint32_t c0 = gp_run_canary(0x004be2u, 1u, 0u, GP_CAPTURE_BASE, 0x3fffffu, GP_CAPTURE_BASE);
+    uint32_t s0_after = g_gp_scratch[0]; // untouched boot opcode is 0x0008F497
+    if (canary_match(c0, &g_fmt2_msb_aligned)) {
+        debugPrint("[7/7] DMA canary 0x4BE2 OK: raw=0x%08X -> %s\n",
+                   (unsigned)c0, g_fmt2_msb_aligned ? "MSB [31:8]" : "LSB [23:0]");
+        return 1;
     }
-    debugPrint("DMA fmt2 canary: raw=0x%08X -> %s\n",
-               (unsigned)canary, g_fmt2_msb_aligned ? "MSB [31:8]" : "LSB [23:0]");
-    return 1;
+
+    uint32_t p0_w4   = gp_run_canary(0x004be2u, 1u,  0x0800u, 0u,              0x3fffffu, 0x0800u);
+    uint32_t p0_w5   = gp_run_canary(0x004be2u, 1u,  0u,      0x0800u,         0x3fffffu, 0x0800u);
+    uint32_t p0_59c2 = gp_run_canary(0x0059c2u, 32u, 0u,      0x0800u,         0x0007ffu, 0x0800u);
+    uint32_t p2_59c2 = gp_run_canary(0x0059c2u, 32u, 0u,      GP_CAPTURE_BASE, 0x0007ffu, GP_CAPTURE_BASE);
+    uint32_t p2_59d2 = gp_run_canary(0x0059d2u, 32u, 0u,      GP_CAPTURE_BASE, 0x0007ffu, GP_CAPTURE_BASE);
+
+    debugPrint("Canary matrix (expect 0x594D5000 or 0x00594D50):\n");
+    debugPrint("  s0=0x%08X p0_w4=0x%08X p0_w5=0x%08X\n",
+               (unsigned)s0_after, (unsigned)p0_w4, (unsigned)p0_w5);
+    debugPrint("  p0_59c2=0x%08X p2_59c2=0x%08X p2_59d2=0x%08X\n",
+               (unsigned)p0_59c2, (unsigned)p2_59c2, (unsigned)p2_59d2);
+
+    if (canary_match(p2_59c2, &g_fmt2_msb_aligned)) {
+        g_dma_ctrl = 0x0059c2u;
+        g_dma_wrap = 0x0007ffu;
+        debugPrint("[7/7] Adopted retail 0x0059C2: raw=0x%08X -> %s\n",
+                   (unsigned)p2_59c2, g_fmt2_msb_aligned ? "MSB [31:8]" : "LSB [23:0]");
+        return 1;
+    }
+
+    debugPrint("ERR: No Page-2 DMA mode landed cleanly.\n");
+    return 0;
 }
+
 
 static int gp_capture_frames(uint32_t num_frames)
 {
@@ -502,12 +567,12 @@ static int gp_capture_frames(uint32_t num_frames)
     while (gp_x_rd(GP_MB_ACTIVE) != 0) Sleep(1);
 
     gp_x_wr(GP_DMA_NODE + 0u, 0x004000u);
-    gp_x_wr(GP_DMA_NODE + 1u, 0x004be2u);
+    gp_x_wr(GP_DMA_NODE + 1u, g_dma_ctrl);
     gp_x_wr(GP_DMA_NODE + 2u, GP_FRAME_WORDS); // 192 words = 6ch * 32 samples
     gp_x_wr(GP_DMA_NODE + 3u, 0x001400u);      // Mixbins 0..5
     gp_x_wr(GP_DMA_NODE + 4u, 0x000000u);
     gp_x_wr(GP_DMA_NODE + 5u, GP_CAPTURE_BASE);
-    gp_x_wr(GP_DMA_NODE + 6u, 0x3fffffu);
+    gp_x_wr(GP_DMA_NODE + 6u, g_dma_wrap);
     gp_x_wr(GP_MB_TARGET, num_frames);
     gp_x_wr(GP_MB_RECORDED, 0u);
     gp_x_wr(GP_MB_ACTIVE, 1u);
@@ -519,6 +584,14 @@ static int gp_capture_frames(uint32_t num_frames)
     debugPrint("ERR: GP capture timed out (recorded=%u/%u)\n",
                (unsigned)gp_x_rd(GP_MB_RECORDED), (unsigned)num_frames);
     return 0;
+}
+
+static void apu_quiesce(void)
+{
+    gp_reset(0);
+    apu_wr(0x5fffc, 1);
+    apu_wr(0x1004, 0);
+    apu_wr(0x2000, apu_rd(0x2000) & ~0x18u);
 }
 
 static inline float gp_unpack_sample(uint32_t raw)

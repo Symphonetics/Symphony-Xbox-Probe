@@ -7,17 +7,27 @@
 #include <stdint.h>
 #include <stdio.h>
 #include "apu_dma.h"
+#define PROBE_VERSION "0.5.0"
 
 static void write_u16_le(FILE *f, uint16_t v) { fwrite(&v, 2, 1, f); }
 static void write_u32_le(FILE *f, uint32_t v) { fwrite(&v, 4, 1, f); }
+
+static int ensure_dir(const char *path)
+{
+    if (CreateDirectoryA(path, NULL)) return 1;
+    DWORD err = GetLastError();
+    if (err == ERROR_ALREADY_EXISTS) return 1;
+    debugPrint("ERR: CreateDirectoryA('%s') failed (err=%lu)\n",
+               path, (unsigned long)err);
+    return 0;
+}
 
 static int write_capture_bundle(const char *root_dir, const char *test_name,
                                 uint32_t num_frames, const char *notes)
 {
     char dir_path[128], wav_path[160], json_path[160];
     snprintf(dir_path, sizeof(dir_path), "%s\\%s", root_dir, test_name);
-    CreateDirectoryA(root_dir, NULL);
-    CreateDirectoryA(dir_path, NULL);
+    if (!ensure_dir(root_dir) || !ensure_dir(dir_path)) return 0;
 
     snprintf(wav_path, sizeof(wav_path), "%s\\source.wav", dir_path);
     snprintf(json_path, sizeof(json_path), "%s\\bundle.json", dir_path);
@@ -75,7 +85,7 @@ static int write_capture_bundle(const char *root_dir, const char *test_name,
                 "{\n"
                 "  \"schema\": \"symphony-daq/1\",\n"
                 "  \"producer\": \"symphony-xbox-probe\",\n"
-                "  \"build_id\": \"0.1.0\",\n"
+                "  \"build_id\": \"" PROBE_VERSION "\",\n"
                 "  \"test\": \"%s\",\n"
                 "  \"source\": { \"rate\": 48000, \"channels\": 6, \"bits\": 32, \"layout\": \"ac3_6ch\" },\n"
                 "  \"frames_32\": %u,\n"
@@ -85,7 +95,17 @@ static int write_capture_bundle(const char *root_dir, const char *test_name,
         fclose(jf);
     }
 
-    debugPrint("\n   pk[FL=%.3f FC=%.3f FR=%.3f BL=%.3f BR=%.3f LFE=%.3f] ",
-               peak[0], peak[1], peak[2], peak[3], peak[4], peak[5]);
+    // Integer fixed-point formatting (nxdk debugPrint omits %f support)
+    int pk_m[6];
+    for (int ch = 0; ch < 6; ch++) {
+        pk_m[ch] = (int)(peak[ch] * 1000.0f + 0.5f);
+    }
+    debugPrint("\n   pk[FL=%d.%03d FC=%d.%03d FR=%d.%03d BL=%d.%03d BR=%d.%03d LFE=%d.%03d] ",
+               pk_m[0] / 1000, pk_m[0] % 1000,
+               pk_m[1] / 1000, pk_m[1] % 1000,
+               pk_m[2] / 1000, pk_m[2] % 1000,
+               pk_m[3] / 1000, pk_m[3] % 1000,
+               pk_m[4] / 1000, pk_m[4] % 1000,
+               pk_m[5] / 1000, pk_m[5] % 1000);
     return 1;
 }

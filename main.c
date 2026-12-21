@@ -61,32 +61,44 @@ static void run_t02_chan_id_6ch(void)
     debugPrint("[2/6] t02_chan_id_6ch (6ch sequential ID)... ");
     apu_voice_t v = voice_new_mono(SRC_SINE997_OFF, SRC_SINE997_SAMPLES);
     gp_x_wr(GP_DMA_NODE + 0u, 0x004000u);
-    gp_x_wr(GP_DMA_NODE + 1u, 0x004be2u);
+    gp_x_wr(GP_DMA_NODE + 1u, g_dma_ctrl);
     gp_x_wr(GP_DMA_NODE + 2u, GP_FRAME_WORDS);
     gp_x_wr(GP_DMA_NODE + 3u, 0x001400u);
     gp_x_wr(GP_DMA_NODE + 4u, 0x000000u);
     gp_x_wr(GP_DMA_NODE + 5u, GP_CAPTURE_BASE);
-    gp_x_wr(GP_DMA_NODE + 6u, 0x3fffffu);
+    gp_x_wr(GP_DMA_NODE + 6u, g_dma_wrap);
     gp_x_wr(GP_MB_TARGET, 1500u);
     gp_x_wr(GP_MB_RECORDED, 0u);
     gp_x_wr(GP_MB_ACTIVE, 1u);
 
+    int timed_out = 0;
     for (int ch = 0; ch < 6; ch++) {
         apu_voice_t vc = v;
         voice_vol_route(&vc, 0, 0);
         voice_bin_route(&vc, 0, ch);
         int h = voice_start(&vc);
         uint32_t target = (uint32_t)(ch + 1) * 250u;
-        while (gp_x_rd(GP_MB_ACTIVE) != 0 && gp_x_rd(GP_MB_RECORDED) < target) Sleep(1);
+        int ms = 0;
+        while (gp_x_rd(GP_MB_ACTIVE) != 0 && gp_x_rd(GP_MB_RECORDED) < target && ms < 3000) {
+            Sleep(1);
+            ms++;
+        }
         voice_stop(h);
+        if (ms >= 3000) { timed_out = 1; break; }
     }
-    while (gp_x_rd(GP_MB_ACTIVE) != 0) Sleep(1);
+    int ms = 0;
+    while (!timed_out && gp_x_rd(GP_MB_ACTIVE) != 0 && ms < 2000) { Sleep(1); ms++; }
+    if (timed_out || ms >= 2000) {
+        debugPrint("TIMEOUT (rec=%u/1500) FAIL\n", (unsigned)gp_x_rd(GP_MB_RECORDED));
+        return;
+    }
     Sleep(20);
     if (write_capture_bundle(PROBE_ROOT, "t02_chan_id_6ch", 1500, "997 Hz stepped sequentially across mixbins 0..5"))
         debugPrint("OK\n");
     else
         debugPrint("FAIL\n");
 }
+
 
 static void run_t03_impulse_6ch(void)
 {
@@ -177,8 +189,10 @@ int main(void)
     debugPrint(" Symphony Xbox Probe v0.1.0 (GP DMA Recorder)\n");
     debugPrint("================================================\n");
 
+    debugPrint("[0/7] Mounting E:...\n");
     if (!nxIsDriveMounted('E')) {
-        nxMountDrive('E', "\\Device\\Harddisk0\\Partition1\\");
+        int mounted = nxMountDrive('E', "\\Device\\Harddisk0\\Partition1\\");
+		debugPrint("[0/7] nxMountDrive('E') -> %d\n", mounted);
     }
 
     if (!apu_dma_init()) {
@@ -197,8 +211,9 @@ int main(void)
     run_t06_frac_pitch_dn();
 
     debugPrint("\nAll 6 tests complete! Bundles written to %s\n", PROBE_ROOT);
-    debugPrint("Copy E:\\symphony-probe\\* to PC and run symphony-daq.\n");
-
-    while (1) Sleep(1000);
-    return 0;
+    debugPrint("Rebooting to dashboard in 10s for FTP...\n");
+	Sleep(10000);
+	apu_quiesce();
+	XReboot();
+	return 0;
 }
